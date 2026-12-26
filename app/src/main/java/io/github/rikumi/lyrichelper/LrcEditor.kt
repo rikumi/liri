@@ -215,7 +215,7 @@ internal fun LocalLrcEditorScreen(onBack: () -> Unit) {
         var observedLoadedKey = "${initialTrack.title} - ${initialTrack.artist}"
         while (true) {
             val loadedKey = prefs.getString("current_lyric_loaded_key", "").orEmpty()
-            if (prefs.getBoolean("editor_active", false) && loadedKey.isNotBlank() && loadedKey != observedLoadedKey) {
+            if (loadedKey.isNotBlank() && loadedKey != observedLoadedKey) {
                 val separator = loadedKey.lastIndexOf(" - ")
                 if (separator > 0) {
                     val newTrack = EditorTrack(loadedKey.substring(0, separator), loadedKey.substring(separator + 3))

@@ -130,6 +130,7 @@ class MainService : NotificationListenerService() {
     private var observedPackageName = ""
     private var lyricBoundaryRunnable: Runnable? = null
     private var editorPauseRunnable: Runnable? = null
+    private val editorPauseGuard = EditorPauseGuard()
     // 数据来源：NoHeartPen/Kanji2Hanzi 的公开《简日汉字对照表》。
     private val settingsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         val overlaySettingChanged = key?.startsWith("overlay_") == true || key?.startsWith("lyric_animation_") == true
@@ -188,6 +189,7 @@ class MainService : NotificationListenerService() {
             if (title.isBlank()) return
             mainHandler.post {
                 isPlaying = state?.state == STATE_PLAYING
+                editorPauseGuard.onPlaybackStateChanged(isPlaying)
                 publishPlaybackState(state)
                 if (!isPlaying) {
                     lyricBoundaryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -205,6 +207,7 @@ class MainService : NotificationListenerService() {
             observedController?.unregisterCallback(this)
             observedController = null
             observedSessionToken = null
+            editorPauseGuard.onPlaybackChanged()
         }
     }
 
@@ -225,7 +228,10 @@ class MainService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         queue = Volley.newRequestQueue(this)
-        settingsPrefs().edit().putBoolean("service_started", true).apply()
+        settingsPrefs().edit()
+            .putBoolean("service_started", true)
+            .remove("editor_active")
+            .apply()
         settingsPrefs().registerOnSharedPreferenceChangeListener(settingsChangeListener)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         if (Settings.canDrawOverlays(this)) showLyricWindow()
@@ -239,6 +245,7 @@ class MainService : NotificationListenerService() {
         lyricBoundaryRunnable = null
         editorPauseRunnable?.let { mainHandler.removeCallbacks(it) }
         editorPauseRunnable = null
+        editorPauseGuard.onEditorStopped()
         observedController = null
         lyricWindow?.let { runCatching { windowManager.removeView(it) } }
         lyricWindow = null
@@ -274,11 +281,11 @@ class MainService : NotificationListenerService() {
                 }
             }
             ACTION_EDITOR_START -> {
-                settingsPrefs().edit().putBoolean("editor_active", true).apply()
+                editorPauseGuard.onEditorStarted()
                 scheduleEditorPause()
             }
             ACTION_EDITOR_STOP -> {
-                settingsPrefs().edit().putBoolean("editor_active", false).apply()
+                editorPauseGuard.onEditorStopped()
                 editorPauseRunnable?.let { mainHandler.removeCallbacks(it) }
                 editorPauseRunnable = null
             }
@@ -566,23 +573,23 @@ class MainService : NotificationListenerService() {
     private fun scheduleEditorPause() {
         editorPauseRunnable?.let { mainHandler.removeCallbacks(it) }
         editorPauseRunnable = null
-        val prefs = settingsPrefs()
-        if (!prefs.getBoolean("editor_active", false)) return
         val controller = observedController ?: return
         val state = controller.playbackState ?: return
-        if (state.state != STATE_PLAYING) return
+        if (!editorPauseGuard.canPause(state.state == STATE_PLAYING)) return
         val duration = controller.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: return
         if (duration <= 0L) return
         val runnable = Runnable {
             val latest = observedController
             val latestState = latest?.playbackState
             if (latest != null && latest === controller
-                && latestState?.state == STATE_PLAYING
-                && settingsPrefs().getBoolean("editor_active", false)
-            ) latest.transportControls.pause()
+                && editorPauseGuard.canPause(latestState?.state == STATE_PLAYING)
+            ) {
+                editorPauseGuard.onPauseDispatched()
+                latest.transportControls.pause()
+            }
         }
         editorPauseRunnable = runnable
-        mainHandler.postDelayed(runnable, (duration - state.position - 1500L).coerceAtLeast(0L))
+        mainHandler.postDelayed(runnable, editorPauseDelayMs(duration, state.position))
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -703,6 +710,10 @@ class MainService : NotificationListenerService() {
                 } else notificationAlbum
 
                 isPlaying = state.state == STATE_PLAYING
+                val controllerChanged = observedSessionToken != controller.sessionToken
+                val trackChanged = title != observedTitle || artist != observedArtist
+                if (controllerChanged || trackChanged) editorPauseGuard.onPlaybackChanged()
+                editorPauseGuard.onPlaybackStateChanged(isPlaying)
                 settingsPrefs().edit()
                     .putString("playback_title", title)
                     .putString("playback_artist", artist)
@@ -716,13 +727,13 @@ class MainService : NotificationListenerService() {
                 observedArtist = artist
                 observedAlbum = album
                 observedPackageName = packageName
-                scheduleEditorPause()
-                if (observedSessionToken != controller.sessionToken) {
+                if (controllerChanged) {
                     observedController?.unregisterCallback(mediaControllerCallback)
                     observedSessionToken = controller.sessionToken
                     observedController = controller
                     controller.registerCallback(mediaControllerCallback)
                 }
+                scheduleEditorPause()
                 val cover = if (metadataMatchesNotification) {
                     metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                         ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
